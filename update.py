@@ -43,8 +43,9 @@ logging.basicConfig(
 
 INSTALL_PATH = os.path.expanduser("~/.config/nvim/update.py")
 # Nightly cron for this script, in UTC:
-# 10:00 UTC = 2:00am PST / 3:00am PDT.
-NIGHTLY_SCHEDULE = "0 10 * * *"
+# 12:25 UTC = 4:25am PST / 5:25am PDT, outside the usual overnight maintenance hours
+# (the config sync adds up to 30 min).
+NIGHTLY_SCHEDULE = "25 12 * * *"
 NVIM_DIR = "/opt/nvim/"
 SYMLINK_PATH = "/usr/bin/nvim"
 APPRUN_PATH = "/opt/nvim/squashfs-root/AppRun"
