@@ -500,59 +500,96 @@ class ConfigRepoManager:
         else:
             logging.error(f"Failed to clone config repo: {result.stderr}")
 
-    def update_repo(self) -> None:
+    @staticmethod
+    def matches_upstream(file_path: str) -> bool:
         """
-        Update the configuration repository, backing up local changes if necessary.
+        Return True when the working copy of file_path is identical to its version
+        at the fetched origin/HEAD.
+
+        Such a file is not a local change: the self-updater writes the latest
+        update.py straight into this checkout, ahead of the sync that pulls the
+        commit carrying it, and that copy needs no backup.
         """
-        logging.debug("Updating config repository")
-        os.chdir(self.config_dir)
+        local = run(
+            ["git", "hash-object", "--", file_path],
+            stdout=PIPE,
+            stderr=PIPE,
+            text=True,
+        )
+        upstream = run(
+            ["git", "rev-parse", "--verify", "--quiet", f"origin/HEAD:{file_path}"],
+            stdout=PIPE,
+            stderr=PIPE,
+            text=True,
+        )
+        return (
+            local.returncode == 0
+            and upstream.returncode == 0
+            and local.stdout.strip() == upstream.stdout.strip()
+        )
+
+    def backup_local_changes(self) -> None:
+        """
+        Copy modified or added files that differ from origin/HEAD to
+        ~/nvim_config_backup/<timestamp>/ before the reset discards them.
+        """
         result = run(
             ["git", "status", "--porcelain"],
             stdout=PIPE,
             stderr=PIPE,
             text=True,
         )
-        modified_files = result.stdout.strip().splitlines()
-        if modified_files:
-            timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup_dir = os.path.expanduser(f"~/nvim_config_backup/{timestamp}/")
-            os.makedirs(backup_dir, exist_ok=True)
-            logging.debug(f"Local changes detected. Backing up to {backup_dir}")
-            for line in modified_files:
-                parts = line.split(maxsplit=1)
-                if len(parts) == 2:
-                    status = parts[0].strip().lower()
-                    file_path = parts[1]
-                    if status in ["m", "a"]:
-                        abs_file_path = os.path.join(self.config_dir, file_path)
-                        backup_file_path = os.path.join(backup_dir, file_path)
-                        logging.debug(f"Backing up {status} file: {abs_file_path}")
-                        if os.path.exists(abs_file_path):
-                            os.makedirs(os.path.dirname(backup_file_path), exist_ok=True)
-                            shutil.copy2(abs_file_path, backup_file_path)
-                            logging.debug(
-                                f"Backed up {abs_file_path} to {backup_file_path}"
-                            )
-                    else:
-                        logging.debug(f"Skipping file with status {status}: {file_path}")
-                else:
-                    logging.error(f"Failed to parse git status line: {line}")
+        to_backup: List[str] = []
+        for line in result.stdout.splitlines():
+            if len(line) < 4:
+                logging.error(f"Failed to parse git status line: {line}")
+                continue
+            status, file_path = line[:2], line[3:]
+            if "M" not in status and "A" not in status:
+                logging.debug(f"Skipping file with status {status.strip()}: {file_path}")
+                continue
+            if self.matches_upstream(file_path):
+                logging.debug(f"{file_path} already matches upstream; no backup needed")
+                continue
+            to_backup.append(file_path)
+        if not to_backup:
+            return
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_dir = os.path.expanduser(f"~/nvim_config_backup/{timestamp}/")
+        logging.debug(f"Local changes detected. Backing up to {backup_dir}")
+        for file_path in to_backup:
+            abs_file_path = os.path.join(self.config_dir, file_path)
+            backup_file_path = os.path.join(backup_dir, file_path)
+            if os.path.exists(abs_file_path):
+                os.makedirs(os.path.dirname(backup_file_path), exist_ok=True)
+                shutil.copy2(abs_file_path, backup_file_path)
+                logging.debug(f"Backed up {abs_file_path} to {backup_file_path}")
+
+    def update_repo(self) -> None:
+        """
+        Update the configuration repository, backing up local changes if necessary.
+        """
+        logging.debug("Updating config repository")
+        os.chdir(self.config_dir)
+        # Fetch first: a local file only needs a backup when it differs from the
+        # version the reset below is about to put in its place.
         result = run(["git", "fetch"], stdout=PIPE, stderr=PIPE, text=True)
-        if result.returncode == 0:
-            run(
-                ["git", "reset", "--hard", "origin/HEAD"],
-                stdout=PIPE,
-                stderr=PIPE,
-            )
-            logging.debug("Repository reset to latest commit.")
-            result = run(["git", "pull"], stdout=PIPE, stderr=PIPE, text=True)
-            if result.returncode != 0:
-                logging.error(f"Failed to pull changes: {result.stderr}")
-                return
-            run(["git", "clean", "-fd"], stdout=PIPE, stderr=PIPE)
-            logging.debug("Cleaned untracked files with git clean.")
-        else:
+        if result.returncode != 0:
             logging.error(f"Failed to fetch remote changes: {result.stderr}")
+            return
+        self.backup_local_changes()
+        run(
+            ["git", "reset", "--hard", "origin/HEAD"],
+            stdout=PIPE,
+            stderr=PIPE,
+        )
+        logging.debug("Repository reset to latest commit.")
+        result = run(["git", "pull"], stdout=PIPE, stderr=PIPE, text=True)
+        if result.returncode != 0:
+            logging.error(f"Failed to pull changes: {result.stderr}")
+            return
+        run(["git", "clean", "-fd"], stdout=PIPE, stderr=PIPE)
+        logging.debug("Cleaned untracked files with git clean.")
 
     def clone_or_update(self) -> None:
         """
